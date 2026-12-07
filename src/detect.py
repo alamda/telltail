@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified detect CLI: score an auth subset with one method, report recall@budget.
 
-    detect --input <csv> --model {novelty,iforest,surprisal,surprisal-mean,surprisal-var,surprisal-edges,all} --budget <B...>
+    detect --input <csv> --model {novelty,iforest,surprisal,surprisal-mean,surprisal-var,surprisal-distinct,all} --budget <B...>
 
 One entrypoint over six detectors. Each model returns a ranked frame with
 time, score, label columns. recall@budget is then the same metric for all of
@@ -25,13 +25,8 @@ from timesplit import (FIRST_REDTEAM_TIME, split_time_from_fraction,
 
 
 def score_novelty(events, split, **_opts):
-    """Rank test edges absent from the train edge set (baseline A)."""
-    seen_edges = novelty.train_edges(events, split)
-    novel_edges = novelty.score_events(events, seen_edges, split)
-    seen_pairs = novelty.train_edges(events, split, keys=novelty.PAIR_KEYS)
-    tiered = novelty.assign_tier(novel_edges, seen_pairs)
-    dest_user_counts = novelty.dest_popularity(events, split)
-    return novelty.rank_alerts(tiered, dest_user_counts).collect()
+    """Rank test triples absent from the train triple set (baseline A)."""
+    return novelty.detect_novel(events, split).collect()
 
 
 def score_iforest(events, split, **_opts):
@@ -52,9 +47,9 @@ def score_iforest(events, split, **_opts):
 def score_surprisal(events, split, method="mad", **_opts):
     """Per-user surprisal z-score over the test window."""
     train, test = split_frame(events, split)
-    ct = surp.count_tables(train)
-    moments = surp.fit_moments(train, ct, method=method)
-    scored = surp.standardize(surp.event_surprisal(test, ct), moments)
+    counts = surp.count_tables(train)
+    moments = surp.fit_moments(train, counts, method=method)
+    scored = surp.standardize(surp.event_surprisal(test, counts), moments)
     return rank_scored(scored.with_columns(score=pl.col("z")))
 
 
@@ -63,9 +58,9 @@ def _score_windowed(events, split, window_seconds, temperature, observable,
     """Per-user z, ranked by a trailing-window observable (see
     surp.window_observable)."""
     train, test = split_frame(events, split)
-    ct = surp.count_tables(train)
-    moments = surp.fit_moments(train, ct, method=method)
-    scored = surp.standardize(surp.event_surprisal(test, ct), moments)
+    counts = surp.count_tables(train)
+    moments = surp.fit_moments(train, counts, method=method)
+    scored = surp.standardize(surp.event_surprisal(test, counts), moments)
     windowed = surp.window_observable(scored, window_seconds, temperature,
                                       observable)
     return rank_scored(windowed.with_columns(score=pl.col("z_win")))
@@ -91,13 +86,14 @@ def score_surprisal_var(events, split, window_seconds=surp.WINDOW_SECONDS,
     return _score_windowed(events, split, window_seconds, None, "var", method)
 
 
-def score_surprisal_edges(events, split, window_seconds=surp.WINDOW_SECONDS,
-                          method="mad", **_opts):
+def score_surprisal_distinct(events, split, window_seconds=surp.WINDOW_SECONDS,
+                             method="mad", **_opts):
     """Distinct (src_comp, dst_comp, auth_type) count in the trailing window.
 
     Ranks busyness, not deviation, and reads no z. The sweep's null observable.
     """
-    return _score_windowed(events, split, window_seconds, None, "edges", method)
+    return _score_windowed(events, split, window_seconds, None, "distinct",
+                           method)
 
 
 def rank_scored(scored):
@@ -113,7 +109,7 @@ SCORERS = {
     "surprisal": score_surprisal,
     "surprisal-mean": score_surprisal_mean,
     "surprisal-var": score_surprisal_var,
-    "surprisal-edges": score_surprisal_edges,
+    "surprisal-distinct": score_surprisal_distinct,
 }
 
 # Columns each model reads. The scan is projected to these so the wide auth
@@ -124,7 +120,7 @@ REQUIRED = {
     "surprisal": surp.NEEDED,
     "surprisal-mean": surp.NEEDED,
     "surprisal-var": surp.NEEDED,
-    "surprisal-edges": surp.NEEDED,
+    "surprisal-distinct": surp.NEEDED,
 }
 
 
@@ -133,7 +129,7 @@ def detect(input_path, model, budgets=DEFAULT_BUDGETS, split_fraction=None,
     """Score `input_path` with `model`, return (ranked, recall_table, redteam).
 
     ranked: the model's scored alerts, one row per test event.
-    recall_table: recall@budget frame (budget, alerts_used, redteam_caught, recall).
+    recall_table: recall@budget frame (budget, n_alerts, n_true_positives, recall).
     redteam: test-window red team count, the recall denominator.
     window_seconds: trailing window, windowed surprisal models only.
     temperature: free-energy T for surprisal-mean; None is the window mean.
@@ -174,7 +170,7 @@ if __name__ == "__main__":
     import sys
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--input", required=True, help="labeled auth subset CSV")
+    parser.add_argument("--input", required=True, help="labeled auth subset (.csv or .csv.gz)")
     parser.add_argument("--model", required=True, choices=(*SCORERS, "all"),
                         help="detector to score with; 'all' runs each in turn")
     parser.add_argument("--budget", type=int, nargs="+", default=None,
@@ -186,7 +182,7 @@ if __name__ == "__main__":
     parser.add_argument("--window", type=int, default=surp.WINDOW_SECONDS,
                         help="windowed-surprisal trailing window in seconds; "
                              f"default {surp.WINDOW_SECONDS}")
-    parser.add_argument("--method", choices=("mad", "meanstd", "logz"),
+    parser.add_argument("--method", choices=("mad", "meanstd", "analytic"),
                         default="mad",
                         help="per-user standardization for the surprisal "
                              "family; default mad")

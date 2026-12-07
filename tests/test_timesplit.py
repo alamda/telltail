@@ -1,8 +1,8 @@
 import polars as pl
 import pytest
 
-from src.timesplit import (FIRST_REDTEAM_TIME, split_time_from_fraction,
-                           split_frame, train_window, eval_window)
+from timesplit import (FIRST_REDTEAM_TIME, split_time_from_fraction,
+                       split_frame, train_window, eval_window)
 
 
 def time_frame(times):

@@ -1,6 +1,6 @@
 import polars as pl
 
-from src.baseline_iforest import (
+from baseline_iforest import (
     align,
     build_features,
     encode,

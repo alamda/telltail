@@ -1,6 +1,10 @@
-import polars as pl
+import math
+import statistics
 
-from src.surprisal import (
+import polars as pl
+import pytest
+
+from surprisal import (
     count_tables,
     event_surprisal,
     fit_moments,
@@ -29,44 +33,44 @@ SAMPLE = auth_lazy_frame([
 
 
 def test_counts_conserve_total():
-    # every axis counts the same rows, so all totals equal N
-    ct = count_tables(SAMPLE)
-    assert ct.N == 5
-    assert ct.pop_dst["n"].sum() == ct.N
-    assert ct.pop_edge["n"].sum() == ct.N
-    assert ct.pop_auth["n"].sum() == ct.N
-    assert ct.user_totals["n_u"].sum() == ct.N
+    # every axis counts the same rows, so all totals equal n_events_pop
+    counts = count_tables(SAMPLE)
+    assert counts.n_events_pop == 5
+    assert counts.pop_edge["count"].sum() == counts.n_events_pop
+    assert counts.pop_auth["count"].sum() == counts.n_events_pop
+    assert counts.user_totals["n_events_user"].sum() == counts.n_events_pop
 
 
 def test_vocab_sizes():
-    ct = count_tables(SAMPLE)
-    assert ct.D == 3    # dst_comp: C2, C3, C9
-    assert ct.E == 4    # edges: (C1,C2),(C1,C3),(C5,C2),(C5,C9)
-    assert ct.A == 2    # auth_type: Kerberos, NTLM
+    counts = count_tables(SAMPLE)
+    assert counts.vocab_size_edge == 4    # edges: (C1,C2),(C1,C3),(C5,C2),(C5,C9)
+    assert counts.vocab_size_auth == 2    # auth_type: Kerberos, NTLM
 
 
 def test_user_edge_repeat_counted():
-    ct = count_tables(SAMPLE)
-    row = ct.user_edge.filter(
+    counts = count_tables(SAMPLE)
+    row = counts.user_edge.filter(
         (pl.col("src_user") == "U1")
         & (pl.col("src_comp") == "C1")
         & (pl.col("dst_comp") == "C2"))
-    assert row["n"].item() == 2
+    assert row["count"].item() == 2
 
 
 def test_user_totals_match_per_axis_sums():
-    # N_u must equal the sum of any per-user axis for that user
-    ct = count_tables(SAMPLE)
-    per_user_dst = ct.user_dst.group_by("src_user").agg(pl.col("n").sum().alias("s"))
-    joined = ct.user_totals.join(per_user_dst, on="src_user")
-    assert (joined["n_u"] == joined["s"]).all()
+    # n_events_user must equal the sum of any per-user axis for that user
+    counts = count_tables(SAMPLE)
+    for tbl in (counts.user_edge, counts.user_auth):
+        per_user = tbl.group_by("src_user").agg(pl.col("count").sum().alias("total"))
+        joined = counts.user_totals.join(per_user, on="src_user")
+        assert (joined["n_events_user"] == joined["total"]).all()
 
 
 def test_population_pools_across_users():
-    # dst C2 seen by U1 (x2) and U2 (x1) -> pop count 3, split over two user rows
-    ct = count_tables(SAMPLE)
-    assert ct.pop_dst.filter(pl.col("dst_comp") == "C2")["n"].item() == 3
-    assert ct.user_dst.filter(pl.col("dst_comp") == "C2").height == 2
+    # Kerberos: U1 x2, U2 x2 -> pop count 4, split over two user rows
+    counts = count_tables(SAMPLE)
+    kerberos = pl.col("auth_type") == "Kerberos"
+    assert counts.pop_auth.filter(kerberos)["count"].item() == 4
+    assert counts.user_auth.filter(kerberos).height == 2
 
 
 # --- pass 2: surprisal, moments, standardization ---
@@ -83,54 +87,54 @@ TRAIN = auth_lazy_frame([
 
 
 def test_surprisal_is_finite_and_positive():
-    ct = count_tables(TRAIN)
-    out = event_surprisal(TRAIN, ct).collect()
-    assert out["s"].is_finite().all()
-    assert (out["s"] > 0).all()   # every prob < 1, so -log > 0
+    counts = count_tables(TRAIN)
+    out = event_surprisal(TRAIN, counts).collect()
+    assert out["surprisal"].is_finite().all()
+    assert (out["surprisal"] > 0).all()   # every prob < 1, so -log > 0
 
 
 def test_novel_edge_scores_above_known_edge():
     # known user U1: novel dst C99 scores higher than the seen dst C2
-    ct = count_tables(TRAIN)
+    counts = count_tables(TRAIN)
     test = auth_lazy_frame([(10, "U1", "C1", "C2", "Kerberos", 0),
                             (11, "U1", "C1", "C99", "Kerberos", 1)])
-    out = event_surprisal(test, ct).collect()
-    by_dst = dict(zip(out["dst_comp"], out["s"]))
+    out = event_surprisal(test, counts).collect()
+    by_dst = dict(zip(out["dst_comp"], out["surprisal"]))
     assert by_dst["C99"] > by_dst["C2"]
 
 
 def test_unseen_user_backs_off_to_population():
-    # no train history: N_u=0, backoff collapses to population, no NaN
-    ct = count_tables(TRAIN)
+    # no train history: n_events_user=0, smoothing collapses to population, no NaN
+    counts = count_tables(TRAIN)
     test = auth_lazy_frame([(10, "U9", "C1", "C2", "Kerberos", 0)])
-    out = event_surprisal(test, ct).collect()
-    assert out["s"].is_finite().all()
+    out = event_surprisal(test, counts).collect()
+    assert out["surprisal"].is_finite().all()
 
 
 def test_moments_have_pooled_fallback():
-    ct = count_tables(TRAIN)
-    m = fit_moments(TRAIN, ct)
+    counts = count_tables(TRAIN)
+    m = fit_moments(TRAIN, counts)
     assert set(m.per_user["src_user"]) == {"U1", "U2"}
-    assert m.scale is not None and m.scale >= 0
+    assert m.pooled_scale is not None and m.pooled_scale >= 0
 
 
 def test_zero_scale_user_rescued_by_pooled():
     # U1's train surprisals are mostly tied -> per-user MAD is 0; z must stay
     # finite via the pooled-scale fallback rather than dividing by eps
-    ct = count_tables(TRAIN)
-    m = fit_moments(TRAIN, ct, method="mad")
+    counts = count_tables(TRAIN)
+    m = fit_moments(TRAIN, counts, method="mad")
     assert m.per_user.filter(pl.col("src_user") == "U1")["scale"].item() == 0.0
     test = auth_lazy_frame([(10, "U1", "C1", "C99", "Kerberos", 1)])
-    z = standardize(event_surprisal(test, ct), m).collect()
+    z = standardize(event_surprisal(test, counts), m).collect()
     assert z["z"].is_finite().all()
-    assert z["scale"].item() == m.scale   # rescued to pooled, not 0
+    assert z["scale"].item() == m.pooled_scale   # rescued to pooled, not 0
 
 
-def test_logz_moments_finite_and_positive_scale_for_tied_user():
-    # U1's train surprisals tie (MAD=0), but the log-Z temperature is derived
+def test_analytic_moments_finite_and_positive_scale_for_tied_user():
+    # U1's train surprisals tie (MAD=0), but the analytic scale is derived
     # from the fitted distribution, so every user gets a finite, nonzero scale
-    ct = count_tables(TRAIN)
-    m = fit_moments(TRAIN, ct, method="logz")
+    counts = count_tables(TRAIN)
+    m = fit_moments(TRAIN, counts, method="analytic")
     assert set(m.per_user["src_user"]) == {"U1", "U2"}
     assert m.per_user["center"].is_finite().all()
     assert m.per_user["scale"].is_finite().all()
@@ -139,34 +143,64 @@ def test_logz_moments_finite_and_positive_scale_for_tied_user():
     assert u1 > 0.0
 
 
-def test_logz_unseen_user_gets_population_moments():
-    # the analytic formula collapses to the pooled center/scale at N_u=0, so an
-    # absent user standardizes against the population temperature with no NaN
-    ct = count_tables(TRAIN)
-    m = fit_moments(TRAIN, ct, method="logz")
+def test_analytic_unseen_user_gets_population_moments():
+    # the analytic formula collapses to the pooled center/scale at n_events_user=0,
+    # so an absent user standardizes against the population moments, no NaN
+    counts = count_tables(TRAIN)
+    m = fit_moments(TRAIN, counts, method="analytic")
     test = auth_lazy_frame([(10, "U9", "C1", "C2", "Kerberos", 0)])
-    z = standardize(event_surprisal(test, ct), m).collect()
-    assert z["center"].item() == m.center
-    assert z["scale"].item() == m.scale
+    z = standardize(event_surprisal(test, counts), m).collect()
+    assert z["center"].item() == m.pooled_center
+    assert z["scale"].item() == m.pooled_scale
     assert z["z"].is_finite().all()
 
 
+def test_analytic_moments_match_scoring_path_over_full_vocab():
+    # Score every (edge, auth_type) in the train vocab through event_surprisal
+    # and take the mean/variance of surprisal under the joint p_u directly.
+    # Must equal the closed-form analytic moments, so scoring and moments share
+    # one smoothing model. U9 is absent from train -> pooled moments.
+    counts = count_tables(SAMPLE)
+    m = fit_moments(SAMPLE, counts, method="analytic")
+    grid = (pl.LazyFrame({"src_user": ["U1", "U2", "U9"]})
+            .join(counts.pop_edge.lazy().select("src_comp", "dst_comp"),
+                  how="cross")
+            .join(counts.pop_auth.lazy().select("auth_type"), how="cross"))
+    brute = (event_surprisal(grid, counts)
+             .with_columns(p=pl.col("p_user_edge") * pl.col("p_user_auth"))
+             .group_by("src_user")
+             .agg(mass=pl.col("p").sum(),
+                  center=(pl.col("p") * pl.col("surprisal")).sum(),
+                  meansq=(pl.col("p") * pl.col("surprisal") ** 2).sum())
+             .with_columns(scale=(pl.col("meansq") - pl.col("center") ** 2)
+                           .sqrt())
+             .collect())
+    analytic = {row["src_user"]: (row["center"], row["scale"])
+                for row in m.per_user.iter_rows(named=True)}
+    analytic["U9"] = (m.pooled_center, m.pooled_scale)
+    for row in brute.iter_rows(named=True):
+        center, scale = analytic[row["src_user"]]
+        assert abs(row["mass"] - 1) < 1e-12   # p_u normalizes over the vocab
+        assert abs(row["center"] - center) < 1e-9
+        assert abs(row["scale"] - scale) < 1e-9
+
+
 def test_standardize_unseen_user_uses_pooled_center_scale():
-    ct = count_tables(TRAIN)
-    m = fit_moments(TRAIN, ct)
+    counts = count_tables(TRAIN)
+    m = fit_moments(TRAIN, counts)
     test = auth_lazy_frame([(10, "U9", "C1", "C2", "Kerberos", 0)])
-    z = standardize(event_surprisal(test, ct), m).collect()
-    assert z["center"].item() == m.center
-    assert z["scale"].item() == m.scale
+    z = standardize(event_surprisal(test, counts), m).collect()
+    assert z["center"].item() == m.pooled_center
+    assert z["scale"].item() == m.pooled_scale
 
 
 # --- windowed mean observable (surprisal density) ---
 
 def _scored_frame(rows):
     """count -> standardize a test frame, returning the z-carrying LazyFrame."""
-    ct = count_tables(TRAIN)
-    m = fit_moments(TRAIN, ct)
-    return standardize(event_surprisal(auth_lazy_frame(rows), ct), m)
+    counts = count_tables(TRAIN)
+    m = fit_moments(TRAIN, counts)
+    return standardize(event_surprisal(auth_lazy_frame(rows), counts), m)
 
 
 def test_window_is_mean_of_z_within_window_per_user():
@@ -273,7 +307,6 @@ def test_free_energy_between_mean_and_max():
 
 def test_nonpositive_temperature_rejected():
     scored = _scored_frame(FREE_ENERGY_ROWS)
-    import pytest
     with pytest.raises(ValueError):
         window_observable(scored, temperature=0.0).collect()
 
@@ -304,8 +337,8 @@ def test_window_var_single_event_is_zero():
     assert out["z_win"].to_list() == [0.0]
 
 
-def test_window_edges_counts_distinct_edge_auth():
-    # z_win is the distinct (edge, auth_type) count over the trailing window;
+def test_window_distinct_counts_triples():
+    # z_win is the distinct triple count over the trailing window;
     # a repeated edge does not add, a new auth_type on the same edge does
     scored = _scored_frame([
         (100, "U1", "C1", "C99", "Kerberos", 1),
@@ -314,23 +347,117 @@ def test_window_edges_counts_distinct_edge_auth():
         (400, "U1", "C1", "C98", "NTLM", 1),      # same edge, new auth
     ])
     out = window_observable(scored, window_seconds=3600,
-                            observable="edges").collect().sort("time")
+                            observable="distinct").collect().sort("time")
     assert out["z_win"].to_list() == [1, 1, 2, 3]
 
 
-def test_window_edges_excludes_events_past_window():
+def test_window_distinct_excludes_events_past_window():
     # an edge older than the window does not count toward the current one
     scored = _scored_frame([
         (100, "U1", "C1", "C99", "Kerberos", 1),
         (100 + 4000, "U1", "C1", "C98", "Kerberos", 1),  # >3600s later
     ])
     out = window_observable(scored, window_seconds=3600,
-                            observable="edges").collect().sort("time")
+                            observable="distinct").collect().sort("time")
     assert out["z_win"].to_list() == [1, 1]
 
 
 def test_unknown_observable_rejected():
     scored = _scored_frame(FREE_ENERGY_ROWS)
-    import pytest
     with pytest.raises(ValueError):
         window_observable(scored, observable="entropy").collect()
+
+
+# --- window semantics: (t - w, t] per user, checked against a plain oracle ---
+
+
+def _z_frame(rows):
+    """rows: (time, src_user, src_comp, dst_comp, auth_type, z) -> LazyFrame.
+
+    z is given directly so expected values can be computed by hand.
+    """
+    cols = ["time", "src_user", "src_comp", "dst_comp", "auth_type", "z"]
+    data = {col: [row[i] for row in rows] for i, col in enumerate(cols)}
+    return pl.LazyFrame(data).with_row_index("row")
+
+
+def test_window_excludes_event_exactly_window_ago():
+    # window at t=3600 is (0, 3600]: t=1 is in, t=0 is out
+    scored = _z_frame([
+        (0, "U1", "C1", "C2", "Kerberos", 1.0),
+        (1, "U1", "C1", "C2", "Kerberos", 5.0),
+        (3600, "U1", "C1", "C2", "Kerberos", 3.0),
+    ])
+    out = window_observable(scored, window_seconds=3600).collect().sort("row")
+    assert out["z_win"].to_list()[-1] == (5.0 + 3.0) / 2
+
+
+def test_window_same_second_events_see_each_other():
+    # both t=100 rows hold {1, 2, 6}, regardless of row order
+    scored = _z_frame([
+        (0, "U1", "C1", "C2", "Kerberos", 1.0),
+        (100, "U1", "C1", "C2", "Kerberos", 2.0),
+        (100, "U1", "C1", "C2", "Kerberos", 6.0),
+    ])
+    out = window_observable(scored, window_seconds=3600).collect().sort("row")
+    assert out["z_win"].to_list() == [1.0, 3.0, 3.0]
+
+
+# Shuffled for excitement. 
+# Cases:
+#   * exact-boundary gaps (U1 0 -> 3600, U2 50 -> 3650)
+#   * a same-second tie (U1 t=100)
+#   * interleaved users
+#   * a large-z event after a gap
+ORACLE_ROWS = [
+    (3600, "U1", "C1", "C2", "Kerberos", 4.0),
+    (50, "U2", "C5", "C6", "Kerberos", 9.0),
+    (0, "U1", "C1", "C2", "Kerberos", 1.0),
+    (100, "U1", "C1", "C3", "Kerberos", 2.0),
+    (3650, "U2", "C5", "C6", "NTLM", 2.0),
+    (100, "U1", "C1", "C3", "NTLM", 3.0),
+    (3700, "U1", "C1", "C2", "Kerberos", 5.0),
+    (60, "U2", "C5", "C7", "Kerberos", -1.0),
+    (9000, "U1", "C4", "C9", "NTLM", 30.0),
+    (12599, "U1", "C1", "C2", "Kerberos", 0.5),
+]
+WINDOW = 3600
+
+
+def _oracle(rows, stat):
+    """stat over each row's window: same user, t - WINDOW < time <= t."""
+    return [stat([q for q in rows
+                  if q[1] == r[1] and r[0] - WINDOW < q[0] <= r[0]])
+            for r in rows]
+
+
+def _z(win):
+    return [q[5] for q in win]
+
+
+def _free_energy(T):
+    return lambda win: T * math.log(statistics.mean(math.exp(z / T)
+                                                    for z in _z(win)))
+
+
+ORACLE_CASES = [
+    ("mean", None, lambda win: statistics.mean(_z(win))),
+    # sample variance (ddof=1), as polars; single event -> 0
+    ("var", None, lambda win: statistics.variance(_z(win))
+     if len(win) > 1 else 0.0),
+    ("distinct", None, lambda win: len({q[2:5] for q in win})),
+    ("mean", 0.5, _free_energy(0.5)),
+    ("mean", 2.0, _free_energy(2.0)),
+    ("mean", 8.0, _free_energy(8.0)),
+]
+
+
+@pytest.mark.parametrize("observable, temperature, stat", ORACLE_CASES,
+                         ids=["mean", "var", "distinct",
+                              "T=0.5", "T=2", "T=8"])
+def test_window_observable_matches_oracle(observable, temperature, stat):
+    out = (window_observable(_z_frame(ORACLE_ROWS), window_seconds=WINDOW,
+                             temperature=temperature, observable=observable)
+           .collect().sort("row"))
+    expected = _oracle(ORACLE_ROWS, stat)
+    assert out["z_win"].to_list() == pytest.approx(expected, abs=1e-9)

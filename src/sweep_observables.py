@@ -7,7 +7,7 @@ peak memory is one stage, and writes rows_<stage>.json. Assembly checks that
 every row shares one alert budget and one red-team denominator, then prints the
 table.
 
-    python src/sweep_observables.py --input data/lanl/derived/compromised_users.csv
+    python src/sweep_observables.py --input data/lanl/derived/compromised_users.csv.gz
 
 Split is always the first red-team event, as in the published table.
 """
@@ -22,28 +22,28 @@ import polars as pl
 
 import detect
 import surprisal as surp
-from evaluate import (DAY_SECONDS, DEFAULT_BUDGETS, _ranked_by_day,
+from evaluate import (DAY_SECONDS, DEFAULT_BUDGETS, _ranked_within_day,
                       recall_at_budget)
 from timesplit import FIRST_REDTEAM_TIME, split_frame, eval_window
 
 # Scoring streams to disk; ranking uses detect.py's engine, so numbers reproduce
 SINK_ENGINE = "streaming"
-STANDARDIZATIONS = ("mad", "meanstd", "logz")
-STAGES = ("novelty", "iforest", *STANDARDIZATIONS, "edges")
+STANDARDIZATIONS = ("mad", "meanstd", "analytic")
+STAGES = ("novelty", "iforest", *STANDARDIZATIONS, "distinct")
 
 # Published row order; unlisted rows (extra temperatures) print last
 ROW_ORDER = [
     ("Isolation Forest (baseline)", "-"),
-    ("Novelty edges (baseline)", "-"),
+    ("Novelty (baseline)", "-"),
     ("Free energy `G_T`, T=8", "mad"),
     ("Window variance", "mad"),
-    ("Distinct-edge count", "mad"),
+    ("Distinct-triple count", "mad"),
     ("Per-event z", "mad"),
     ("Per-event z", "meanstd"),
-    ("Per-event z", "logz"),
+    ("Per-event z", "analytic"),
     ("Window mean (default)", "mad"),
     ("Window mean", "meanstd"),
-    ("Window mean", "logz"),
+    ("Window mean", "analytic"),
 ]
 
 
@@ -64,12 +64,12 @@ def _unstable_days(ranked, budgets):
     carry mixed labels, so which one is reviewed decides whether a red-team
     event is caught. All-benign or all-inside ties cannot move the count.
     """
-    by_day = _ranked_by_day(ranked, "time", "score", DAY_SECONDS)
+    within_day = _ranked_within_day(ranked, "time", "score", DAY_SECONDS)
     unstable = {}
     for b in budgets:
-        cutoff = (by_day.filter(pl.col("day_rank") == b - 1)
+        cutoff = (within_day.filter(pl.col("day_rank") == b - 1)
                   .select("day", pl.col("score").alias("cutoff_score")))
-        tied = (by_day.join(cutoff, on="day")
+        tied = (within_day.join(cutoff, on="day")
                 .filter(pl.col("score") == pl.col("cutoff_score"))
                 .group_by("day")
                 .agg(outside=(pl.col("day_rank") >= b).sum(),
@@ -88,8 +88,8 @@ def _row(method, standardization, ranked, redteam, budgets):
         "standardization": standardization,
         "n_scored": ranked.height,
         "redteam": redteam,
-        "caught": {b: r["redteam_caught"] for b, r in keyed.items()},
-        "alerts_used": {b: r["alerts_used"] for b, r in keyed.items()},
+        "n_true_positives": {b: r["n_true_positives"] for b, r in keyed.items()},
+        "n_alerts": {b: r["n_alerts"] for b, r in keyed.items()},
         "recall": {b: r["recall"] for b, r in keyed.items()},
         "unstable_days": _unstable_days(ranked, budgets),
     }
@@ -100,16 +100,16 @@ def _fit(input_path, method):
 
     Moments are refit per stage, never shared. The printed pooled scale makes
     that checkable: `standardize` floors every per-user scale at it and it is
-    method-dependent (mad near 1.19, logz near 2.055).
+    method-dependent (mad near 1.19, analytic near 2.055).
     """
     events = _events(input_path, surp.NEEDED)
     split = FIRST_REDTEAM_TIME
     train, test = split_frame(events, split)
-    ct = surp.count_tables(train)
-    moments = surp.fit_moments(train, ct, method=method)
-    print(f"[{method}] pooled center {moments.center:.4f}, "
-          f"scale {moments.scale:.4f}")
-    return events, split, test, ct, moments
+    counts = surp.count_tables(train)
+    moments = surp.fit_moments(train, counts, method=method)
+    print(f"[{method}] pooled center {moments.pooled_center:.4f}, "
+          f"scale {moments.pooled_scale:.4f}")
+    return events, split, test, counts, moments
 
 
 def stage_baseline(model, input_path, budgets):
@@ -117,7 +117,7 @@ def stage_baseline(model, input_path, budgets):
     events = _events(input_path, detect.REQUIRED[model])
     split = FIRST_REDTEAM_TIME
     ranked = detect.SCORERS[model](events, split)
-    label = ("Novelty edges (baseline)" if model == "novelty"
+    label = ("Novelty (baseline)" if model == "novelty"
              else "Isolation Forest (baseline)")
     return [_row(label, "-", ranked, _redteam(events, split), budgets)]
 
@@ -128,9 +128,9 @@ def stage_standardization(method, input_path, budgets, window, temps, out_dir):
     mad also carries free energy and window variance, which the published
     table reports only there.
     """
-    events, split, test, ct, moments = _fit(input_path, method)
+    events, split, test, counts, moments = _fit(input_path, method)
     redteam = _redteam(events, split)
-    scored = surp.standardize(surp.event_surprisal(test, ct), moments)
+    scored = surp.standardize(surp.event_surprisal(test, counts), moments)
 
     # one expensive pass; every observable below reads this file
     cache = out_dir / f"scored_{method}.parquet"
@@ -171,28 +171,28 @@ def stage_standardization(method, input_path, budgets, window, temps, out_dir):
     return rows
 
 
-def stage_edges(input_path, budgets, window):
-    """Distinct-edge count. Its own stage: the rolling n_unique has unknown
-    cost and needs the string edge keys other stages project away."""
-    events, split, test, ct, moments = _fit(input_path, "mad")
+def stage_distinct(input_path, budgets, window):
+    """Distinct-triple count. Its own stage: the rolling n_unique has unknown
+    cost and needs the string triple keys other stages project away."""
+    events, split, test, counts, moments = _fit(input_path, "mad")
     redteam = _redteam(events, split)
-    scored = surp.standardize(surp.event_surprisal(test, ct), moments)
+    scored = surp.standardize(surp.event_surprisal(test, counts), moments)
 
-    windowed = surp.window_observable(scored, window, None, "edges")
+    windowed = surp.window_observable(scored, window, None, "distinct")
     ranked = detect.rank_scored(windowed.with_columns(score=pl.col("z_win")))
-    # the edges join drops or duplicates on a repeated (user, time)
+    # the distinct join drops or duplicates on a repeated (user, time)
     n_test = int(test.select(pl.len()).collect().item())
     if ranked.height != n_test:
-        raise SystemExit(f"edges join changed row count: {n_test:,} test rows "
-                         f"in, {ranked.height:,} out")
-    return [_row("Distinct-edge count", "mad", ranked, redteam, budgets)]
+        raise SystemExit(f"distinct join changed row count: {n_test:,} test "
+                         f"rows in, {ranked.height:,} out")
+    return [_row("Distinct-triple count", "mad", ranked, redteam, budgets)]
 
 
 def run_stage(stage, input_path, budgets, window, temps, out_dir):
     if stage in ("novelty", "iforest"):
         return stage_baseline(stage, input_path, budgets)
-    if stage == "edges":
-        return stage_edges(input_path, budgets, window)
+    if stage == "distinct":
+        return stage_distinct(input_path, budgets, window)
     return stage_standardization(stage, input_path, budgets, window, temps,
                                  out_dir)
 
@@ -221,24 +221,24 @@ def assemble(out_dir, budgets):
     if len(redteam) != 1:
         problems.append(f"red-team denominator differs across rows: {redteam}")
     for b in map(str, budgets):
-        used = {r["alerts_used"][b] for r in rows}
-        if len(used) != 1:
+        n_alerts_seen = {r["n_alerts"][b] for r in rows}
+        if len(n_alerts_seen) != 1:
             # a differing row has lost or duplicated test events
-            problems.append(f"alerts_used at B={b} differs across rows: {used}")
+            problems.append(f"n_alerts at B={b} differs across rows: {n_alerts_seen}")
 
     header = ("| Method | Standardization | "
               + " | ".join(f"B={b}" for b in budgets) + " |")
     rule = "| --- | --- | " + " | ".join("---" for _ in budgets) + " |"
     lines = [header, rule]
     for r in rows:
-        cells = " | ".join(str(r["caught"][str(b)]) for b in budgets)
+        cells = " | ".join(str(r["n_true_positives"][str(b)]) for b in budgets)
         lines.append(f"| {r['method']} | {r['standardization']} | {cells} |")
     table = "\n".join(lines)
 
     n = rows[0]["redteam"]
     print(f"\nred-team events in test window: {n:,}")
-    print("alerts_used: " + ", ".join(
-        f"B={b} {rows[0]['alerts_used'][str(b)]:,}" for b in budgets))
+    print("n_alerts: " + ", ".join(
+        f"B={b} {rows[0]['n_alerts'][str(b)]:,}" for b in budgets))
     print(f"test events scored: {rows[0]['n_scored']:,}")
     print(f"\nred-team events caught out of {n}\n")
     print(table)
@@ -265,8 +265,8 @@ def assemble(out_dir, budgets):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input",
-                        default="data/lanl/derived/compromised_users.csv",
-                        help="labeled auth subset CSV")
+                        default="data/lanl/derived/compromised_users.csv.gz",
+                        help="labeled auth subset (.csv or .csv.gz)")
     parser.add_argument("--out-dir", default="outputs/sweep",
                         help="stage results, scored-frame cache, final table")
     parser.add_argument("--budget", type=int, nargs="+",

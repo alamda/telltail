@@ -1,6 +1,6 @@
 import polars as pl
 
-from src.detect import score_iforest
+from detect import score_iforest
 
 SPLIT = 100
 

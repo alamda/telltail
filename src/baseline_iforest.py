@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Baseline B: Isolation Forest over auth/logon features.
+"""Isolation Forest Baseline over auth/logon features.
 
 Fit forest on train window, score test window.
 Anomaly score is -score_samples: higher -> more isolated/sus
 
-Features: one-hot auth_type, logon_type, auth_orientation, outcome,
-plus hour of day and the user's train fan-out (distinct destinations).
+Features:
+- One-hot, low cardinality: auth_type, logon_type, auth_orientation, outcome
+- Numeric: hour of day, user's train fan-out (distinct destinations).
 
 Schema (from make_subsets.py):
   time, src_user, dst_user, src_comp, dst_comp, auth_type,
@@ -18,20 +19,17 @@ FEATURE_COLS = ["auth_type", "logon_type", "auth_orientation", "outcome"]
 USER_COL = "src_user"
 DEST_COL = "dst_comp"
 
-# Columns features and output use. Project scan_csv to these; drops src_comp,
-# dst_user so the wide auth schema never loads.
+# Columns that features and output use.
 NEEDED = ("time", USER_COL, DEST_COL, *FEATURE_COLS, "label")
 
 
 def encode(frame, cols=FEATURE_COLS):
-    """One-hot the categorical columns into a numeric feature frame."""
+    """One-hot categorical columns into numeric feature frame."""
     return frame.select(cols).to_dummies(cols)
 
 
 def user_fanout(train, user_col=USER_COL, dest_col=DEST_COL):
-    """Distinct destinations per user in train.
-
-    Computed from train, applied to test."""
+    """Distinct destinations per user in train."""
     return (train.group_by(user_col)
             .agg(pl.col(dest_col).n_unique().alias("user_dest_count")))
 
@@ -39,7 +37,7 @@ def user_fanout(train, user_col=USER_COL, dest_col=DEST_COL):
 def build_features(frame, dest_counts, user_col=USER_COL):
     """One-hot categoricals plus hour and user_dest_count.
 
-    hour:            (time // 3600) % 24.
+    hour:            (time // 3600) % 24, counted from t=0 (not wall clock).
     user_dest_count: train fan-out for the user, 0 if not seen in train.
 
     Select only needed columns before joining.
@@ -75,7 +73,7 @@ def fit_forest(train_features, seed=0):
 
 
 def score(model, test_features):
-    """Anomaly score per row. Higher is more isolated."""
+    """Anomaly score per row. Higher is more isolated (note added -1 factor)."""
     return -model.score_samples(matrix(test_features))
 
 
@@ -88,7 +86,7 @@ if __name__ == "__main__":
                            split_frame)
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("input", help="labeled auth subset CSV")
+    parser.add_argument("input", help="labeled auth subset (.csv or .csv.gz)")
     parser.add_argument("--split-fraction", type=float, default=None,
                         help="train/test split at this fraction of the time range "
                              "(0-1); default is the first red team event")
